@@ -1,0 +1,101 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    # GitHub-hosted runners ki hard limit 6 ghante (360 minute) hai.
+    # Is se zyada likhne ka koi faida nahi, job 6 ghante par band ho jayegi.
+    timeout-minutes: 360
+
+    steps:
+      - name: Configure RDP (secure settings)
+        run: |
+          # Remote Desktop on karo
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Network Level Authentication ON rakho (zyada mehfooz)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 1 -Force
+          # SecurityLayer 2 = TLS encryption
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 2 -Force
+
+          # Port 3389 sirf Tailscale network (100.64.0.0/10) ke liye khulega, baqi internet ke liye nahi
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" | Out-Null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP user (password from GitHub Secrets)
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if (-not $env:RDP_PASSWORD) {
+              Write-Error "RDP_PASSWORD secret set nahi hai. Repo Settings > Secrets mein add karein."
+              exit 1
+          }
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -ErrorAction Stop
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          Write-Host "User 'RDP' ban gaya. (Password logs mein print nahi hoga.)"
+
+      - name: Install Tailscale (latest)
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Connect to Tailscale
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey=$env:TS_KEY --hostname="gh-runner-$env:GITHUB_RUN_ID" --unattended
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 12 -and -not $tsIP; $i++) {
+              Start-Sleep -Seconds 5
+              $tsIP = & $ts ip -4
+          }
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP nahi mila."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP port
+        run: |
+          $r = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $r.TcpTestSucceeded) {
+              Write-Error "Port 3389 par connection fail."
+              exit 1
+          }
+          Write-Host "RDP port theek hai."
+
+      - name: Keep alive
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address : $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: (jo aapne RDP_PASSWORD secret mein rakha)"
+          Write-Host "==================`n"
+          Write-Host "Yaad rahe: 6 ghante baad GitHub job band kar dega aur saara data mit jayega."
+
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP active"
+              Start-Sleep -Seconds 300
+          }
+
+      - name: Disconnect Tailscale
+        if: always()
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout
